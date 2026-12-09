@@ -1,221 +1,238 @@
-# Stock Price Predictor with Reddit Sentiment Analysis
+# TicSkim: Does Reddit Sentiment Improve Next-Day Stock Price Prediction?
 
-A machine learning project that predicts a stock's closing price using historical market data and sentiment extracted from Reddit posts. The project combines **natural language processing (NLP)** with a **bidirectional Long Short-Term Memory (BiLSTM)** neural network to explore whether community sentiment can provide additional signals for stock-price prediction.
+TicSkim is a small research project that tests whether **public sentiment from Reddit** adds predictive signal for a stock's **next-day closing price** beyond historical price and volume data. It combines a pretrained transformer sentiment model (RoBERTa) with a bidirectional LSTM (BiLSTM) forecaster, and compares two otherwise identical models: one trained **with** a daily sentiment feature and one trained **without** it.
 
-The implementation is provided as a Jupyter notebook designed primarily for **Google Colab**.
+> **Current finding (TSLA, data through 2026-12-08):** under the same train/test split, the model **with** sentiment reached a test RMSE of **$7.93**, and the model **without** sentiment reached **$7.55**. In this experiment, adding the sentiment feature did **not** reduce prediction error. See [Results](#results) and [Limitations](#limitations-and-threats-to-validity) before drawing conclusions. These are single runs, the two models were trained for different numbers of rounds, and no naive baseline has been computed yet.
 
-## Overview
+---
 
-The notebook builds an end-to-end experimental pipeline:
+## Contents
 
-1. Load historical stock data from Yahoo Finance using a ticker symbol, or upload a CSV file.
-2. Collect ticker-related Reddit posts using an external `historical` helper module.
-3. Classify Reddit post titles with a pretrained RoBERTa sentiment model.
-4. Aggregate sentiment by date and construct a sentiment feature weighted by post upvotes.
-5. Combine daily sentiment with historical stock features.
-6. Create five-day input sequences and train a BiLSTM regression model.
-7. Evaluate closing-price predictions using root mean squared error (RMSE) and plot predicted versus actual values.
-8. Generate a sample prediction using recent records from the processed dataset.
+- [Research question](#research-question)
+- [Repository structure](#repository-structure)
+- [Data](#data)
+- [Method](#method)
+- [Experimental setup](#experimental-setup)
+- [Results](#results)
+- [Limitations and threats to validity](#limitations-and-threats-to-validity)
+- [Reproducing the experiments](#reproducing-the-experiments)
+- [Roadmap](#roadmap)
+- [Disclaimer](#disclaimer)
 
-## Tech Stack
+---
 
-| Area | Tools / Libraries |
+## Research question
+
+**RQ:** Given the previous five trading days of open, high, low, and volume, does adding a daily Reddit sentiment score lower the error of a neural network that predicts the next day's closing price?
+
+**Hypothesis:** If online investor communities carry information that the market hasn't yet priced in, then a model with a sentiment feature should have lower out-of-sample error than the same model without it.
+
+**Case study:** Tesla (TSLA), one of the most widely discussed stocks on retail-investing forums.
+
+---
+
+## Repository structure
+
+| Path | Description |
 | --- | --- |
-| Language and environment | Python, Jupyter Notebook, Google Colab |
-| Market data | `yfinance`, CSV input |
-| Reddit data | `praw`, external `historical` module |
-| NLP | Hugging Face `transformers`, `cardiffnlp/twitter-roberta-base-sentiment-latest` |
-| Deep learning | TensorFlow / Keras, bidirectional LSTM |
-| Data processing | pandas, NumPy, scikit-learn |
-| Visualization | Matplotlib, Seaborn |
+| `Ticker_Stock_Predictor.ipynb` | **Sentiment model.** Full pipeline: price data, Reddit collection, RoBERTa sentiment scoring, daily aggregation, merge, BiLSTM training and evaluation. Inputs: Open, High, Low, Volume, **sentiment**. |
+| `Regular_Stock_Predictor.ipynb` | **Baseline (no sentiment).** Same price preprocessing, windowing, split and BiLSTM architecture. Inputs: Open, High, Low, Volume. |
+| `test/Ticker_Stock_Predictor.html` | Rendered output of the sentiment run on TSLA (2026-12-08). |
+| `test/Regular_Stock_Predictor.html` | Rendered output of the no-sentiment run on TSLA (2026-12-08). |
+| `historical.py` | Collects ticker-matching Reddit posts from 17 investing subreddits with PRAW and writes `<TICKER>_reddit_data.csv`. |
+| `createDF.py` | Reusable module that builds the merged price + sentiment table and caches it (`<TICKER>_df.pkl`), refreshing cached data only when its latest record is more than five days old. |
+| `spot.py` | Watchlist of tickers used for experiments. |
+| `train.py` | Entry point that runs `createDF.run()`. |
+| `AAPL_reddit_data.csv`, `AAPL_df.csv`, `AAPL_df.pkl` | Cached example data for Apple (AAPL): raw Reddit posts and the merged daily table. |
 
-## Model Architecture
+---
 
-The regression network uses the following layers:
+## Data
+
+### Market data
+
+Daily OHLCV prices come from Yahoo Finance via `yfinance` (`period="max"`, split-adjusted). The pipeline requires at least 100 trading days.
+
+| Ticker | Trading days | Date range | Close price range |
+| --- | --- | --- | --- |
+| TSLA | 4,137 | 2010-06-29 to 2026-12-08 | $1.05 to $489.88 |
+
+### Reddit data
+
+`historical.py` searches each of the following subreddits for the ticker, sorted by top score:
+
+`wallstreetbets, finance, investing, stocks, StockMarket, SecurityAnalysis, options, daytrading, pennystocks, algotrading, dividends, stockpicks, ValueInvesting, robinhood, stocktwits, weedstocks, cryptocurrencies`
+
+A post is kept if a whitespace-separated token of its title, after removing a leading `$` and punctuation, matches the ticker exactly. For each post it records the **title**, the **posting date (UTC)**, and the **score (upvotes)**.
+
+| Ticker | Posts collected | Date range | Days with sentiment (after cleaning) |
+| --- | --- | --- | --- |
+| TSLA | 472 | 2012-10-04 to 2026-12-07 | 352 (at most 8.5% of trading days) |
+
+---
+
+## Method
 
 ```text
-Input: 5 consecutive trading records × 5 features
-    ↓
-Bidirectional LSTM (64 units, ReLU, return_sequences=True)
-    ↓
-Bidirectional LSTM (32 units)
-    ↓
-Dense (32 units, ReLU)
-    ↓
-Dense (16 units, ReLU)
-    ↓
-Dense (1 unit: predicted closing price)
+Reddit titles ──► RoBERTa sentiment ──► daily mean × log(upvotes) ──┐
+                                                                     ├─► merge by date ──► z-score ──► 5-day windows ──► BiLSTM ──► next-day Close
+Yahoo Finance OHLCV ─────────────────────────────────────────────────┘
 ```
 
-**Input features:** `Open`, `High`, `Low`, `Volume`, and `sentiment`.
+### 1. Sentiment scoring
 
-**Target:** the next record's `Close` price.
+Each title is classified by [`cardiffnlp/twitter-roberta-base-sentiment-latest`](https://huggingface.co/cardiffnlp/twitter-roberta-base-sentiment-latest), which returns a label and a confidence score `c`. The label is mapped to a signed value:
 
-**Training configuration in the notebook:**
+| Label | Value |
+| --- | --- |
+| positive | `+c` |
+| negative | `-c` |
+| neutral | `c - 0.5` |
 
-- Sequence length: 5 trading records
-- Train/test split: 75% / 25% (`random_state=42`)
-- Optimizer: Adam (`learning_rate=0.0005`)
-- Loss: mean squared error (MSE)
-- Maximum epochs: 100
-- Early stopping: validation loss, `patience=5`, `min_delta=0.001`
-- Best-model checkpoint: `dnn/rnn.keras`
-- Evaluation metric: RMSE
+### 2. Daily aggregation
 
-> **Important:** The notebook currently uses a shuffled random train/test split rather than a chronological split. For a realistic forecasting evaluation, split observations in time order and fit normalization parameters using training data only.
+Posts with missing upvote counts are dropped. For each posting date, the sentiment values and upvote counts are averaged, and the daily feature is
 
-## Sentiment Analysis Pipeline
-
-The notebook analyzes Reddit post **titles**, using the pretrained Hugging Face model:
-
-[`cardiffnlp/twitter-roberta-base-sentiment-latest`](https://huggingface.co/cardiffnlp/twitter-roberta-base-sentiment-latest)
-
-The model returns a sentiment label (`positive`, `neutral`, or `negative`) and confidence score. The notebook converts these outputs into a numerical sentiment value:
-
-- **Positive:** `+score`
-- **Negative:** `-score`
-- **Neutral:** `score - 0.5`
-
-For each post date, it calculates mean upvotes and mean sentiment. It then constructs the feature:
-
-```python
-log_weighted_sentiment = sentiment_value * np.log(Upvotes)
+```text
+sentiment_d = mean_sentiment_d × log(mean_upvotes_d)
 ```
 
-The daily feature is merged with the historical stock-price dataset. Trading days without a matching sentiment record are assigned a sentiment value of `0`.
+so days whose posts drew more attention get larger-magnitude sentiment, with diminishing returns.
 
-> **Caution:** The logarithm requires positive upvote counts to avoid invalid or non-finite values. The sentiment feature is an experimental heuristic, not a calibrated financial sentiment index.
+### 3. Merge and preprocessing
 
-## Getting Started
+Sentiment is left-joined onto trading days by calendar date. Trading days with no posts get `sentiment = 0`, and posts dated on non-trading days are dropped. Open, High, Low and Volume are converted to z-scores; `Close` (the target) and `sentiment` stay in their original units.
 
-### 1. Clone the repository
+### 4. Windowing
 
-```bash
-git clone https://github.com/ZanoTJ/TicSkim.git
-cd TicSkim
-```
+A 5-day sliding window produces input–target pairs. The input is the features of days `d-4 … d`, and the target is the **Close of day `d+1`**. Closing prices are not model inputs.
 
-Replace the placeholder URL with your own repository URL.
+### 5. Model
 
-### 2. Install dependencies
+| Layer | Configuration |
+| --- | --- |
+| Bidirectional LSTM | 64 units per direction, ReLU, `return_sequences=True` |
+| Bidirectional LSTM | 32 units per direction |
+| Dense | 32, ReLU |
+| Dense | 16, ReLU |
+| Dense (output) | 1, linear (predicted Close in USD) |
 
-In Google Colab or a Jupyter environment, install:
+The sentiment model has 79,681 parameters (5 input features). The baseline is identical except that it has 4 input features.
+
+---
+
+## Experimental setup
+
+Both notebooks use the same settings unless noted.
+
+| Setting | Value |
+| --- | --- |
+| Ticker | TSLA |
+| Windows | 4,131 (window length 5) |
+| Split | Random 75/25, `random_state=42` → 3,098 train / 1,033 test. The windows count is the same in both notebooks, so **both models are evaluated on the same test windows**. |
+| Loss / optimizer | MSE / Adam (`lr = 5e-4`), batch size 32 |
+| Early stopping | Monitors `val_loss`, `patience=5`, `min_delta=1e-3`, restores best checkpoint |
+| Metric | RMSE in USD on the test windows |
+| Training rounds | **Sentiment model: 1 round** (stopped at epoch 24). **Baseline: 5 consecutive rounds**, each resuming from the best checkpoint (23 + 14 + 7 + 8 + 6 = 58 epochs). |
+
+---
+
+## Results
+
+### Test RMSE (TSLA, 1,033 test windows, run on 2026-12-08)
+
+| Model | Inputs | Training | Test RMSE (USD) |
+| --- | --- | --- | --- |
+| Baseline (`Regular_Stock_Predictor`) | Open, High, Low, Volume | 5 rounds, 58 epochs | **7.55** |
+| Sentiment (`Ticker_Stock_Predictor`) | Open, High, Low, Volume, sentiment | 1 round, 24 epochs | 7.93 |
+| Persistence (predict tomorrow = today's close) | none | none | *not yet computed* |
+
+In this run, the model with sentiment had about **5% higher** RMSE than the model without it. That difference is small compared with run-to-run variation, and the baseline got more training, so the experiment does **not** support the hypothesis that the sentiment feature lowers error. It also does not show that sentiment hurts.
+
+> An earlier run (TSLA data through March 2025) produced a test RMSE of $7.16 for the sentiment model. The matching no-sentiment result from that run was not saved, so it is not reported here.
+
+### Single-day example: forecast for 2026-12-08
+
+Both notebooks predict the most recent trading day from the five days before it (2026-12-01 to 2026-12-07).
+
+| Forecast | Predicted Close | Error vs. actual ($364.70) |
+| --- | --- | --- |
+| Persistence (Dec 7 close) | $368.12 | +$3.42 |
+| Baseline | $387.06 | +$22.36 |
+| Sentiment | $401.26 | +$36.56 |
+
+TSLA fell about 10% on Dec 7 (from $410.65 to $368.12), and both models overshot the next day's close. Because the split is random, this window may also have been part of the training data, so this example is only illustrative.
+
+---
+
+## Limitations and threats to validity
+
+These issues limit what the current numbers can show, and fixing them is the next step of the project.
+
+1. **Random split of overlapping windows.** Neighboring windows share four of five days, so a random split lets the model interpolate between near-identical training samples instead of forecasting the future. A **chronological split** (train on the past, test on the future) is required for a forecasting claim.
+2. **Test set also used for validation.** Early stopping and checkpoint selection use the test windows, which biases the reported RMSE downward.
+3. **Unequal training.** The baseline trains for 5 rounds; the sentiment model trains for 1. A fair ablation needs an identical training procedure.
+4. **No naive baseline.** Predicting raw prices lets a model get a low dollar RMSE just by tracking the current price. The persistence forecast is the standard reference point, and a model that doesn't beat it hasn't shown forecasting skill.
+5. **Single runs.** Each configuration was trained once. Results should be averaged over several random seeds and compared with a significance test (e.g., Diebold–Mariano).
+6. **Normalization leakage.** Z-score statistics are computed on the full dataset before splitting. They should be fit on training data only.
+7. **Sparse sentiment.** Only about 8.5% of TSLA trading days have any posts. Filling the rest with `0` makes "no posts" look the same as "neutral posts."
+8. **Sentiment construction.** The neutral mapping (`c − 0.5`) is mostly positive. `log(upvotes)` is zero at 1 upvote and negative below it. Searching by top score favors popular posts and is limited by Reddit's search API. Posts that mention several tickers are counted for each.
+9. **Scale-dependent metric.** TSLA prices span $1 to $490, so dollar RMSE is dominated by recent, high-priced years. Return-based targets and scale-free metrics (MAPE, directional accuracy) would make results comparable over time and across tickers.
+
+---
+
+## Reproducing the experiments
+
+### Requirements
 
 ```bash
 pip install pandas numpy matplotlib seaborn scikit-learn yfinance praw transformers torch tensorflow
 ```
 
-The `historical` module imported by the notebook is **not included in the supplied notebook**. You must provide a compatible `historical.py` implementation or replace its Reddit-data collection step. Depending on that module, Reddit API credentials and additional setup may be required.
+The notebooks were run in **Google Colab** (GPU runtime). The CSV upload option uses `google.colab.files`.
 
-### 3. Create a `config.py` file with your API keys:
+### API credentials
+
+Create `config.py` in the project root (it is git-ignored):
+
 ```python
-# Alpha Vantage API
+# Alpha Vantage API (used by historical.get_historic_data)
 API_KEY = "your_alphavantage_api_key"
 
-# Reddit API
+# Reddit API (used by historical.get_posts)
 CLIENT_ID = "your_reddit_client_id"
 CLIENT_SECRET = "your_reddit_client_secret"
 ```
 
-### 4. Open the notebook
+### Steps
 
-Open **`Ticker_Stock_Predictor.ipynb`** in Google Colab or Jupyter. The CSV upload flow uses `google.colab.files`, so Google Colab is the easiest environment for that option.
+1. Create the checkpoint folder: `mkdir dnn`
+2. **Baseline:** open `Regular_Stock_Predictor.ipynb`, run the *Search and Load stock file by Ticker* cell, enter `TSLA`, and run the remaining cells. Skip the CSV-upload cell unless you are loading your own file.
+3. **Sentiment model:** open `Ticker_Stock_Predictor.ipynb`, upload `historical.py`, `spot.py` and `config.py` to the Colab session, load `TSLA` the same way, and run the remaining cells. `historical.launch()` writes `TSLA_reddit_data.csv`.
+4. Compare the `Final score (RMSE)` printed by each notebook. Rendered outputs of the reference runs are in `test/`.
 
-### 5. Load stock data
+Reddit search results and Yahoo Finance data change over time, so rerunning on a later date will give slightly different data and numbers.
 
-Choose **one** of the two notebook data-loading paths:
+---
 
-**Option A — Yahoo Finance:**
+## Roadmap
 
-```python
-df = loadDFbyTicker()
-```
+- [ ] Chronological train / validation / test split with walk-forward evaluation
+- [ ] Persistence and linear-regression baselines
+- [ ] Identical training procedure for both models, repeated over at least 10 seeds
+- [ ] Predict log-returns and direction; report RMSE, MAE, MAPE and directional accuracy
+- [ ] Fit normalization on training data only
+- [ ] Add a "has posts" indicator so missing sentiment isn't treated as neutral
+- [ ] Assign posts to the next trading session instead of dropping weekend posts
+- [ ] Compare the Twitter-domain RoBERTa with a finance-domain model (e.g., FinBERT)
+- [ ] Extend the study to many tickers, from retail favorites to rarely discussed large caps
 
-Enter a ticker symbol when prompted (for example, `AAPL`). The function downloads the maximum available price history and requires at least 100 rows.
+---
 
-**Option B — CSV upload:**
+## Tech stack
 
-```python
-df = loadDFbyCSV()
-```
-
-Upload a CSV with compatible historical-price columns, including `Open`, `High`, `Low`, `Close`, and `Volume`, and a date-based index suitable for the later date merge. The supplied CSV loader does not automatically parse a date column or establish the index, so you may need to adapt it for your file.
-
-> Both options appear as executable cells in the notebook. Running both will overwrite `df`; use only the method you want.
-
-### 6. Prepare Reddit sentiment data
-
-The notebook calls:
-
-```python
-import historical
-historical.launch(global_ticker)
-```
-
-It expects this step to produce a file named:
-
-```text
-<TICKER>_reddit_data.csv
-```
-
-with at least the following columns:
-
-| Column | Description |
-| --- | --- |
-| `Title` | Reddit post title to classify |
-| `Post_Date` | Post date to join with historical prices |
-| `Upvotes` | Upvote count for sentiment weighting |
-
-If you already have a compatible Reddit CSV, you can skip the collection call and place the file where the notebook expects it. Ensure post dates align with trading dates and the date column is parseable.
-
-### 7. Run preprocessing, training, and evaluation
-
-Continue through the notebook cells to compute sentiment values, aggregate daily features, generate five-record sequences, train the neural network, and display RMSE and a prediction chart.
-
-Create the model checkpoint directory before training:
-
-```python
-import os
-os.makedirs('dnn', exist_ok=True)
-```
-
-## Known Issues and Limitations
-
-The uploaded notebook is an **experimental prototype** and has a few points to address before claiming a fully reproducible result:
-
-1. **Undefined variable:** In the sentiment aggregation cell, `combined_df.groupby('Post_Date')` references `combined_df`, which is not defined in the provided notebook. It appears intended to be `grouped_df.groupby('Post_Date')`.
-2. **Missing Reddit helper:** `historical` is imported but its source code is not included in this notebook; the collection step cannot run without it or a compatible replacement CSV.
-3. **CSV format assumptions:** The CSV loader does not explicitly parse dates or set a date index, although the feature-merging step expects date-indexed stock data.
-4. **Time-series evaluation:** The random split mixes dates between training and testing. A chronological split is preferable to estimate performance on future prices.
-5. **Data leakage risk:** Z-score statistics are computed across the full dataset before splitting. Fit scalers on the training partition and apply them to validation/test observations.
-6. **Checkpoint directory:** `dnn/` must exist before saving `dnn/rnn.keras`.
-7. **Validation and test overlap:** The test partition is used for validation during training and for the final RMSE; use a separate held-out test partition for unbiased final evaluation.
-8. **Sentiment/date coverage:** Reddit post dates, missing records, and non-positive upvote counts require careful handling.
-9. **Prediction scope:** The sample “real implementation” predicts a held-out position from the existing processed dataset rather than fetching live inputs and making an independently verified future-market forecast.
-
-## Results
-
-The notebook calculates RMSE as:
-
-```python
-rmse = np.sqrt(metrics.mean_squared_error(pred, y_test))
-```
-
-It also plots the model's predictions against actual closing prices. **No verified numerical RMSE is reported in this README**, since a reproducible benchmark, dataset/ticker specification, and finalized evaluation protocol have not been established from the supplied notebook alone.
-
-## Future Improvements
-
-- Use a chronological train/validation/test split and walk-forward evaluation.
-- Compare stock-only inputs against stock-plus-sentiment inputs to quantify the sentiment feature's contribution.
-- Add baselines such as a naive last-close predictor and standard regression models.
-- Package the Reddit collection helper, dependency versions, and sample data schema for reproducibility.
-- Handle market holidays, post timestamps, after-market information, missing sentiment, and upvote edge cases.
-- Add error metrics such as MAE and MAPE (where appropriate), plus directional accuracy.
-- Add repeatable inference scripts or a simple user interface.
+Python · pandas · NumPy · scikit-learn · TensorFlow/Keras · Hugging Face Transformers · yfinance · PRAW · Matplotlib · Seaborn · Google Colab
 
 ## Disclaimer
 
-This project is for **education and research**, not investment advice. Stock-price predictions are uncertain and should not be used as the sole basis for trading decisions.
-=======
-# TicSkim
-A stock prediction RNN model with traditional way + sentiment analysis through HuggingFace
+This project is for **education and research only** and is **not investment advice**. Stock prices are hard to predict, and these models should not be used to make trading decisions.
